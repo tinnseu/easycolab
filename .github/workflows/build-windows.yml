@@ -16,9 +16,25 @@ on:
       - ".github/workflows/build-windows.yml"
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+    paths:
+      - "VERSION"
+      - "windows_app/**"
+      - "colab_bridge.py"
+      - "app.py"
+      - "runtime_auth.py"
+      - "EasyColab_Server.ipynb"
+      - ".github/workflows/build-windows.yml"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   build-windows-x64:
@@ -28,18 +44,64 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/EasyColab.app/
+            !/macos_app/
+            !/ios_app/
+            !/android_app/
+            !/tests/
+            !/.idea/
+            !/shot.png
+            !/app_1.PNG
+            !/app_2.PNG
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - name: Restore cached Python 3.12 virtualenv
+        id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .uv-python
+            .venv
+          key: venv-win-x64-py312-${{ hashFiles('windows_app/requirements-windows.txt') }}
+
+      - name: Set up uv
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: windows_app/requirements-windows.txt
+          enable-cache: true
+          cache-dependency-glob: "windows_app/requirements-windows.txt"
 
-      - name: Install dependencies
+      - name: Install dependencies into Python 3.12 virtualenv
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}\.uv-python
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r windows_app/requirements-windows.txt
+          $ErrorActionPreference = "Stop"
+          uv python install 3.12
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv venv .venv --clear --python 3.12 --managed-python
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv pip install --python .venv\Scripts\python.exe -r windows_app/requirements-windows.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Activate Python 3.12 virtualenv
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $venvScripts = Join-Path $env:GITHUB_WORKSPACE ".venv\Scripts"
+          $pyExe = Join-Path $venvScripts "python.exe"
+          if (-not (Test-Path $pyExe)) {
+            throw "Virtualenv python executable not found at $pyExe"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $venvScripts
+          & $pyExe --version
 
       - name: Generate multi-size AppIcon.ico
         run: python windows_app/generate_icon.py
@@ -54,9 +116,19 @@ jobs:
       - name: Smoke-test packaged EasyColab.exe (CLI bridge & native main window)
         shell: pwsh
         run: |
-          $out = & .\dist\EasyColab\EasyColab.exe --bridge-cli auth_status
-          Write-Host "Bridge CLI smoke output: $out"
-          if (-not ($out -match '"ok"')) {
+          $ErrorActionPreference = "Stop"
+          $stdoutFile = Join-Path $env:RUNNER_TEMP "bridge-cli-stdout.txt"
+          $stderrFile = Join-Path $env:RUNNER_TEMP "bridge-cli-stderr.txt"
+          $proc = Start-Process -FilePath ".\dist\EasyColab\EasyColab.exe" `
+            -ArgumentList "--bridge-cli", "auth_status" `
+            -RedirectStandardOutput $stdoutFile `
+            -RedirectStandardError $stderrFile `
+            -NoNewWindow -Wait -PassThru
+          $out = if (Test-Path $stdoutFile) { [System.IO.File]::ReadAllText($stdoutFile).Trim() } else { "" }
+          $err = if (Test-Path $stderrFile) { [System.IO.File]::ReadAllText($stderrFile).Trim() } else { "" }
+          Write-Host "Bridge CLI smoke output (exit $($proc.ExitCode)): $out"
+          if ($err) { Write-Host "Bridge CLI stderr: $err" }
+          if ($proc.ExitCode -ne 0 -or -not ($out -match '"ok"\s*:\s*true')) {
             throw "EasyColab.exe --bridge-cli smoke test failed!"
           }
           & .\windows_app\test_packaged_window.ps1 -ExePath .\dist\EasyColab\EasyColab.exe
@@ -75,8 +147,20 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  attach-release-asset:
+    name: Attach Windows ZIP to GitHub Release
+    needs: build-windows-x64
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download EasyColab-Windows-x64 Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: EasyColab-Windows-x64
+
       - name: Attach to GitHub Release (on tag push v*)
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: EasyColab-Windows-x64.zip
