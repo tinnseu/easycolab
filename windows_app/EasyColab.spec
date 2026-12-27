@@ -104,7 +104,11 @@ try:
     hiddenimports += collect_submodules("jupyter_kernel_client")
 except Exception:
     pass
+hiddenimports = sorted(set(hiddenimports))
 
+# Include "__main__" explicitly so PyInstaller's initialize_modgraph() does not
+# mutate `self.excludes` in-place via `excludes += ("__main__",)` after _check_guts,
+# which would otherwise invalidate incremental Analysis-00.toc cache reuse.
 excludes = [
     "PySide6.QtWebEngineCore",
     "PySide6.QtWebEngineWidgets",
@@ -122,6 +126,7 @@ excludes = [
     "matplotlib",
     "scipy",
     "torch",
+    "__main__",
 ]
 
 a = Analysis(
